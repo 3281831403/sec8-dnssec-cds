@@ -35,7 +35,7 @@ def limits(mode=DEFAULT_MODE):
     """Return the caps that a plan in this mode must obey."""
     if mode not in MODES:
         raise ValueError(ERROR)
-    entry = MODES[DEFAULT_MODE]
+    entry = MODES[mode]
     return {
         "mode": mode,
         "max_records": entry["max_records"],
@@ -86,7 +86,7 @@ def parse_cds(text):
         if len(parts) != 8:
             raise ValueError(ERROR)
         owner, ttl, klass, rtype, keytag, algorithm, digest_type, digest = parts
-        if rtype != "CDS":
+        if klass != "IN" or rtype != "CDS":
             raise ValueError(ERROR)
         records.append(
             {
@@ -136,8 +136,12 @@ def key_tag(rdata):
     """The RFC 4034 key tag of DNSKEY RDATA."""
     payload = bytes(rdata)
     total = 0
-    for item in payload:
-        total += item
+    for index, item in enumerate(payload):
+        if index % 2 == 0:
+            total += item << 8
+        else:
+            total += item
+    total += (total >> 16) & 0xFFFF
     return total & 0xFFFF
 
 
@@ -149,7 +153,7 @@ def _wire(owner):
 
 def ds_digest(owner, rdata, digest_type):
     """The DS digest of one DNSKEY under a canonical owner name."""
-    payload = bytes(rdata)
+    payload = _wire(owner) + bytes(rdata)
     if int(digest_type) == 2:
         return hashlib.sha256(payload).hexdigest()
     if int(digest_type) == 4:
@@ -163,7 +167,7 @@ def is_delete(record):
         return False
     if int(record["digest_type"]) != 0:
         return False
-    return False
+    return record["digest"] in ("00", "0")
 
 
 def match_cds(cds_records, dnskey_records):
@@ -235,7 +239,7 @@ def plan_update(cds_text, dnskey_text, now, state, mode=DEFAULT_MODE):
             return _refuse(result, attempted, "unknown_algorithm")
         if record["digest_type"] not in DIGEST_SIZES:
             return _refuse(result, attempted, "unknown_digest_type")
-        if len(record["digest"]) < 8:
+        if len(record["digest"]) != DIGEST_SIZES[record["digest_type"]]:
             return _refuse(result, attempted, "bad_digest_length")
     for key in dnskey_records:
         if key["flags"] not in (256, 257) or key["protocol"] != 3:
@@ -254,12 +258,17 @@ def plan_update(cds_text, dnskey_text, now, state, mode=DEFAULT_MODE):
                 raise ValueError(ERROR)
             key = (record["keytag"], record["algorithm"], record["digest_type"])
             if key in seen:
+                if seen[key] != record["digest"]:
+                    raise ValueError(ERROR)
                 continue
             seen[key] = record["digest"]
             collected.append(record)
     except ValueError:
         return _refuse(result, attempted, "noncanonical_records")
-    ordered = list(collected)
+    ordered = sorted(
+        collected,
+        key=lambda item: (item["keytag"], item["algorithm"], item["digest_type"]),
+    )
     result["stage"] = "digest"
     attempted.append("digest")
     try:
@@ -285,7 +294,7 @@ def plan_update(cds_text, dnskey_text, now, state, mode=DEFAULT_MODE):
         return result
     if not outcome["matches"]:
         return _refuse(result, attempted, "empty_records")
-    if int(now) - int(state["published_at"]) <= caps["hold_down"]:
+    if int(now) - int(state["published_at"]) < caps["hold_down"]:
         result.update(
             state="waiting",
             stage="policy",
@@ -310,7 +319,7 @@ def apply_update(state, plan):
     """Apply a ready plan once; the zone serial moves by exactly one."""
     if plan["state"] not in ("ready", "delete"):
         raise ValueError(ERROR)
-    if int(plan["serial"]) > state["serial"]:
+    if int(plan["serial"]) != state["serial"]:
         raise ValueError(ERROR)
     state["ds"] = sorted(
         [list(item) for item in plan["records"]],
